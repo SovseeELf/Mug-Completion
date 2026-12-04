@@ -4,7 +4,7 @@ English | [简体中文](README_ZH.md)
 
 A **4K rhythm game chart completion tool** built on top of [Mapperatorinator v32](https://github.com/OliBomby/Mapperatorinator), supporting Malody (`.mcz`) and osu!mania (`.osz` / `.osu`).
 
-When I make charts, I often lose motivation after mapping the main challenging sections. I ended up with a pile of unfinished charts, so I built Mugcompletion to fill in the gaps.
+When I used to make charts, I often lost interest as soon as I finished mapping the main hard parts. I had a pile of abandoned charts, so I made this project to deal with them.
 
 Both `v1` and `v2` model weights are bundled with the repository (you can switch between them directly in the WebUI). On first launch, the official `Mapperatorinator-v32` base model (~830 MB) is automatically downloaded from Hugging Face and verified by SHA-256.
 

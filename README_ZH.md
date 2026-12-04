@@ -4,7 +4,7 @@
 
 基于 [Mapperatorinator v32](https://github.com/OliBomby/Mapperatorinator) 底座微调的 **4K 音游谱面补全工具**（支持 Malody `.mcz` 与 osu!mania `.osz` / `.osu`）。
 
-我自己写谱时，经常写完主要的难段就没了继续写的热情，手里也攒了一堆半成品谱。我做 Mugcompletion，就是想把这些谱里剩下的空白补上。
+自己之前写谱时经常写完主难段就失去热情了，手里一堆烂尾谱，做这个项目就是为了处理他们。
 
 仓库内已附带 `v1`、`v2` 两版模型权重（可在界面中直接切换）。首次启动时会自动从 Hugging Face 下载并校验原版 `Mapperatorinator-v32` 基座模型（约 830 MB）。
 
