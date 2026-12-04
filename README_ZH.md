@@ -1,4 +1,4 @@
-# Mugcompletion
+# Mug Completion
 
 [English](README.md) | 简体中文
 
@@ -27,8 +27,8 @@
 **显存/内存**：GPU 模式需要 **2 GB 显存**。
 
 ```bash
-git clone https://github.com/SovseeELf/Mugcompletion.git
-cd Mugcompletion
+git clone https://github.com/SovseeELf/Mug-Completion.git
+cd Mug-Completion
 ```
 
 然后直接双击 **`start.bat`** 即可：
@@ -56,8 +56,8 @@ start.bat
 ## 手动安装（Linux / macOS / 命令行）
 
 ```bash
-git clone https://github.com/SovseeELf/Mugcompletion.git
-cd Mugcompletion
+git clone https://github.com/SovseeELf/Mug-Completion.git
+cd Mug-Completion
 
 python -m venv .venv
 source .venv/bin/activate
@@ -78,7 +78,7 @@ python fill_webui.py --port 5001 --open-browser
 ## 目录结构
 
 ```text
-Mugcompletion/
+Mug-Completion/
 ├── start.bat               # 一键检查依赖并启动 WebUI
 ├── install.bat             # 环境安装脚本（创建 .venv 并下载基座）
 ├── fill_webui.py           # WebUI 服务主入口
@@ -98,7 +98,7 @@ Mugcompletion/
 ## 碎碎念
 
 - 模型生成效果受随机种子影响比较大，如果刚开头写出来的段落不太满意，建议直接重试；v2模型不如v1稳定，仅作为实验性选项保留，一般来说推荐用v1。
-- 第一次做深度学习相关的项目，一路下来从Mugdiffusion和Mapperatorinator获得了不少技术启发，仓库名Mugcompletion也是致敬一下Mugdiffusion。
+- 第一次做深度学习相关的项目，一路下来从Mugdiffusion和Mapperatorinator获得了不少技术启发，项目名 **Mug Completion** 也是致敬一下Mugdiffusion。
 - 作者b站 @黑前白屋
 
 ---

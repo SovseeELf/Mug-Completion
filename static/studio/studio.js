@@ -1154,7 +1154,7 @@
     if (!c) return '';
     if (c.display_name) return c.display_name;
     const m = /[\\/]preserved_checkpoints[\\/](v\d+[^\\/]*)$/i.exec(String(c.path || ''));
-    return m ? `Mugcompletion ${c.name || m[1]}` : '';
+    return m ? `Mug Completion ${c.name || m[1]}` : '';
   };
   const runName = (p) => { const parts = String(p).split(/[\\/]/); const i = parts.lastIndexOf('checkpoints'); return (i > 0 ? parts[i - 1] : parts.at(-2) || '').replace(/^p6_frozen_native_/, 'run '); };
   async function loadCheckpoints({ quiet = true } = {}) {

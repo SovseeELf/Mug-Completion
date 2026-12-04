@@ -1,4 +1,4 @@
-# Mugcompletion
+# Mug Completion
 
 English | [简体中文](README_ZH.md)
 
@@ -27,8 +27,8 @@ Requirements: **Python 3.10+** and **Git** (NVIDIA GPU recommended; CPU mode is 
 **VRAM / RAM**: GPU mode requires **2 GB of VRAM**.
 
 ```bash
-git clone https://github.com/SovseeELf/Mugcompletion.git
-cd Mugcompletion
+git clone https://github.com/SovseeELf/Mug-Completion.git
+cd Mug-Completion
 ```
 
 Double-click **`start.bat`**:
@@ -56,8 +56,8 @@ start.bat
 ## Manual Setup (Linux / macOS / CLI)
 
 ```bash
-git clone https://github.com/SovseeELf/Mugcompletion.git
-cd Mugcompletion
+git clone https://github.com/SovseeELf/Mug-Completion.git
+cd Mug-Completion
 
 python -m venv .venv
 source .venv/bin/activate
@@ -78,7 +78,7 @@ python fill_webui.py --port 5001 --open-browser
 ## Project Structure
 
 ```text
-Mugcompletion/
+Mug-Completion/
 ├── start.bat               # Check dependencies and launch the WebUI
 ├── install.bat             # Create .venv, install dependencies, download base model
 ├── fill_webui.py           # WebUI server entry point
@@ -98,7 +98,7 @@ Mugcompletion/
 ## Author's Notes
 
 - Generation quality is fairly sensitive to the random seed. If the opening section doesn't feel right, stopping and hitting **Retry** for a fresh seed usually helps a lot. `v2` is less consistent than `v1` and is kept as an experimental option — `v1` is recommended for everyday use.
-- This is my first deep learning project. Many thanks to **Mugdiffusion** and **Mapperatorinator** for all the technical inspiration along the way — the repository name `Mugcompletion` is a tribute to Mugdiffusion.
+- This is my first deep learning project. Many thanks to **Mugdiffusion** and **Mapperatorinator** for all the technical inspiration along the way — the name **Mug Completion** is a tribute to Mugdiffusion.
 - Bilibili: **@黑前白屋**
 
 ---

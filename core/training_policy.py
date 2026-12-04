@@ -36,10 +36,10 @@ def _p6_summary(path, manifest):
                 modified=(path / 'p6_manifest.json').stat().st_mtime,
                 architecture_id=manifest['architecture_id'], model_version=6,
                 training_version=ver,
-                display_name=f'Mugcompletion {path.name}' if release else None,
+                display_name=f'Mug Completion {path.name}' if release else None,
                 conditioning_revision=manifest.get('conditioning_revision', 1),
                 adaptation_config=manifest.get('adaptation_config'), arm=manifest.get('arm'),
-                source=('Mugcompletion' if release else
+                source=('Mug Completion' if release else
                         f'{ver} r3 · 解码器 LoRA' if manifest.get('adaptation_config') else
                         f'{ver} r3 · 参考适配' if manifest.get('conditioning_revision') == 3 else f'{ver} · 冻结原版 v32'),
                 generation_mode='p6_native')
