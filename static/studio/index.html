@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0a0b">
+  <title>gap·fill — mania 4K 谱面补全</title>
+  <link rel="icon" href="/static/icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Serif+SC:wght@400;600&display=swap" media="print" onload="this.media='all'">
+  <link rel="stylesheet" href="/static/studio/studio.css?v=12">
+  <script>
+    // Prevent browser from opening/downloading dropped files before studio.js mounts.
+    window.addEventListener('dragover', function (e) { e.preventDefault(); }, false);
+    window.addEventListener('drop', function (e) { e.preventDefault(); }, false);
+  </script>
+</head>
+<body class="is-empty">
+  <div class="grain" aria-hidden="true"></div>
+
+  <div class="app">
+    <!-- ░░ Left Deck: Playfield (细准焦) ░░ -->
+    <aside class="deck" id="deck" aria-label="四轨谱面预览">
+      <div class="deck-head">
+        <span class="mono dim">PLAYFIELD</span>
+        <span class="mono" id="deckClock">0:00.000</span>
+        <button type="button" class="deck-select-btn" id="selectModeBtn" aria-pressed="false" title="开启后直接在谱面上拖动即可框选区间（也可用 Shift+拖动）">
+          <i></i><span>框选</span>
+        </button>
+      </div>
+      <div class="deck-stage" id="deckStage">
+        <canvas id="playfield" tabindex="0" aria-label="四轨谱面：滚轮移动时间，Ctrl+滚轮缩放，拖动红线微调区间边界，Shift+拖动框选新区间"></canvas>
+        <div class="deck-empty" id="deckEmpty" aria-hidden="true">
+          <span>DROP</span><span>A</span><span>CHART</span>
+        </div>
+      </div>
+      <div class="deck-mixer" aria-label="打击音效音量">
+        <button type="button" class="deck-hit-btn" id="hitsoundBtn" aria-pressed="true" title="开关打击音效（H）">
+          <i></i><span>打击音</span>
+        </button>
+        <input type="range" id="hitsoundVol" class="mini-range" min="0" max="100" step="1" value="50" aria-label="打击音音量">
+        <output class="mono" id="hitsoundVolValue">50%</output>
+      </div>
+      <div class="transport">
+        <button type="button" class="play" id="playBtn" aria-label="播放 / 暂停（空格）" disabled>
+          <svg class="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>
+          <svg class="i-pause" viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
+        </button>
+        <div class="zoom" role="group" aria-label="缩放">
+          <button type="button" id="zoomOut" aria-label="显示更长时间">−</button>
+          <output class="mono" id="zoomValue">1.2s</output>
+          <button type="button" id="zoomIn" aria-label="显示更短时间">+</button>
+        </div>
+        <label class="mini-select" title="分度线吸附">
+          <select id="division" aria-label="分度线">
+            <option value="off">无线</option>
+            <option value="1">1/1</option>
+            <option value="2">1/2</option>
+            <option value="4" selected>1/4</option>
+            <option value="8">1/8</option>
+          </select>
+        </label>
+        <label class="pill-toggle" title="生成时自动跟随（F）">
+          <input type="checkbox" id="follow" checked><span>跟随</span>
+        </label>
+      </div>
+    </aside>
+
+    <div class="page">
+      <header class="topbar">
+        <a class="wordmark" href="/studio" aria-label="gap fill">
+          <span class="wm-gap">gap</span><span class="wm-dot">·</span><span class="wm-fill">fill</span>
+        </a>
+        <nav class="crumbs mono" aria-label="位置">
+          <span>MANIA 4K</span><i>/</i><span id="crumbFile">未载入谱面</span>
+        </nav>
+        <div class="top-actions">
+          <span class="chip" id="chipService" data-state="pending" aria-live="polite"><i></i><b>连接中</b></span>
+          <button type="button" class="top-btn" id="guideBtn">使用教程</button>
+          <button type="button" class="top-btn mono" id="keysBtn" title="快捷键">?</button>
+        </div>
+      </header>
+
+      <!-- ░░ Hero / Upload ░░ -->
+      <section class="hero" id="hero">
+        <p class="kicker mono"><span id="heroKicker">MANIA 4K</span></p>
+        <h1 class="hero-title" id="heroTitle">4K 谱面补全</h1>
+        <p class="hero-sub" id="heroSub"></p>
+
+        <dl class="stats" id="stats" hidden>
+          <div><dt>物件</dt><dd id="statNotes">—</dd></div>
+          <div><dt>时长</dt><dd id="statLength">—</dd></div>
+          <div><dt>BPM</dt><dd id="statBpm">—</dd></div>
+        </dl>
+
+        <div class="source" id="source">
+          <label class="drop" id="drop" tabindex="0">
+            <input type="file" id="fileInput" accept=".osu,.osz,.mcz,.zip" hidden>
+            <span class="drop-mark" aria-hidden="true">
+              <svg viewBox="0 0 48 48"><path d="M24 31V9m0 0-8 8m8-8 8 8"/><path d="M9 29v8a2 2 0 0 0 2 2h26a2 2 0 0 0 2-2v-8"/></svg>
+            </span>
+            <span class="drop-copy">
+              <strong id="dropTitle">拖入 .mcz · .osz · .osu</strong>
+              <span id="dropSub">或点击选择文件</span>
+            </span>
+            <span class="drop-cta mono">BROWSE ↗</span>
+          </label>
+        </div>
+
+        <!-- ░░ Quick 3-step guide shown on empty landing ░░ -->
+        <ol class="onboard" id="onboard" aria-label="使用步骤">
+          <li>
+            <span class="onb-no">01</span>
+            <h4>导入谱面</h4>
+            <p>支持 <code>.mcz</code> / <code>.osz</code> / <code>.osu</code>，左侧可预览和试听。</p>
+          </li>
+          <li>
+            <span class="onb-no">02</span>
+            <h4>确定待写区间</h4>
+            <p>自动检测空段，或切到手动模式自选范围。</p>
+          </li>
+          <li>
+            <span class="onb-no">03</span>
+            <h4>局部重写</h4>
+            <p>全曲条拖动框选，左侧谱面拖边界微调后重写。</p>
+          </li>
+        </ol>
+      </section>
+
+      <!-- ░░ Overview Strip ░░ -->
+      <section class="strip" id="strip" hidden>
+        <div class="strip-head">
+          <h2 class="label">全曲概览</h2>
+          <ul class="legend mono">
+            <li><i class="lg-orig"></i>原谱</li>
+            <li><i class="lg-gen"></i>生成</li>
+            <li><i class="lg-gap"></i>待写</li>
+            <li><i class="lg-sel"></i>选区</li>
+          </ul>
+          <p class="strip-hint mono dim" id="stripHint">点击定位 · 拖动框选/调边界 · 右键删除</p>
+        </div>
+        <canvas id="overview" aria-label="全曲概览"></canvas>
+      </section>
+
+      <!-- ░░ Main Bench: Simplified Setup + Console ░░ -->
+      <section class="bench" id="bench">
+        <div class="setup">
+          <article class="step" id="stepGaps">
+            <header><span class="step-no">01</span><h3>待写区间</h3><span class="step-aside mono" id="gapSummary">—</span></header>
+            <div class="seg" role="radiogroup" aria-label="区间来源">
+              <button type="button" role="radio" data-gap-mode="auto" aria-checked="true">自动检测</button>
+              <button type="button" role="radio" data-gap-mode="manual" aria-checked="false">手动指定</button>
+            </div>
+            <div class="field-row" id="autoFields">
+              <label class="field">
+                <span>空段阈值</span>
+                <span class="num-input"><input type="number" id="gapThreshold" min="0.1" step="0.1" value="1.5"><em>秒</em></span>
+              </label>
+              <p class="hint">无键超过该时长自动补写，点击条目可跳转。</p>
+            </div>
+            <p class="hint" id="manualHint" hidden>全曲条拖动框选，左侧谱面拖边界微调。</p>
+            <ol class="gap-list" id="gapList"></ol>
+            <div class="gap-actions" id="manualActions" hidden>
+              <button type="button" class="ghost sm" id="addGapBtn">+ 在当前位置添加</button>
+              <button type="button" class="ghost sm" id="copyAutoBtn">填入自动检测结果</button>
+              <button type="button" class="ghost sm danger" id="clearGapsBtn">清空</button>
+            </div>
+          </article>
+
+          <article class="step" id="stepOptions">
+            <header><span class="step-no">02</span><h3>模型与生成</h3><button type="button" class="link mono" id="resetOptions">恢复默认</button></header>
+            <div class="field">
+              <div class="field-head">
+                <span>模型检查点</span>
+                <span class="field-links">
+                  <button type="button" class="link mono" id="unloadBtn" title="释放显存中的模型" disabled>卸载模型</button>
+                  <button type="button" class="link mono" id="rescanBtn">↻ 重新扫描</button>
+                </span>
+              </div>
+              <select id="checkpoint" aria-label="模型检查点"><option value="">正在扫描…</option></select>
+              <p class="ck-meta mono" id="ckMeta">—</p>
+              <p class="ck-warn" id="ckWarn" hidden></p>
+            </div>
+            <label class="slider">
+              <span class="slider-head"><span>温度</span><output class="mono" id="tempValue">1.00</output></span>
+              <input type="range" id="temperature" min="0.5" max="1.5" step="0.01" value="1">
+              <span class="slider-scale mono"><i>0.50 · 稳定</i><i>1.00 · 推荐</i><i>1.50 · 多样</i></span>
+            </label>
+            <div class="seed-block">
+              <label class="switch-row">
+                <input type="checkbox" id="fixedSeed">
+                <span class="switch" aria-hidden="true"></span>
+                <span class="switch-copy"><b>固定种子</b><small>开启后可复现结果</small></span>
+              </label>
+              <div class="seed-input-row" id="seedRow" hidden>
+                <input type="number" id="seed" step="1" placeholder="输入整数种子">
+                <button type="button" class="icon-btn boxed" id="diceBtn" aria-label="随机生成一个种子" title="随机一个">
+                  <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1.2"/><circle cx="15" cy="15" r="1.2"/><circle cx="15" cy="9" r="1.2"/><circle cx="9" cy="15" r="1.2"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="field">
+              <span>同时打包导出</span>
+              <div class="export-tiles">
+                <label class="tile"><input type="checkbox" id="exportOsz" checked><span><b>.osz</b><small>osu!</small></span></label>
+                <label class="tile"><input type="checkbox" id="exportMcz" checked><span><b>.mcz</b><small>Malody</small></span></label>
+                <label class="tile static"><input type="checkbox" checked disabled><span><b>.osu</b><small>始终提供</small></span></label>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div class="console" id="console">
+          <section class="run" id="run" data-state="idle">
+            <div class="run-top mono">
+              <span class="run-state" id="runState">READY</span>
+              <span class="run-time" id="runTime">—</span>
+            </div>
+            <div class="run-figure" id="runFigure" aria-live="polite"><span id="runNumber">—</span><small id="runUnit"></small></div>
+            <p class="run-phase" id="runPhase">载入谱面后即可开始。</p>
+            <p class="run-detail mono" id="runDetail"></p>
+            <div class="run-bar" aria-hidden="true"><i id="runBar"></i></div>
+            <div class="run-actions">
+              <button type="button" class="cta" id="runBtn" disabled>
+                <span>补全谱面</span><kbd class="mono">Ctrl ↵</kbd>
+              </button>
+              <button type="button" class="ghost" id="continueBtn" hidden>
+                <span>继续生成</span>
+              </button>
+              <button type="button" class="cta-stop" id="stopBtn" hidden>停止</button>
+            </div>
+          </section>
+
+          <section class="card result" id="resultCard" hidden>
+            <header><h3>下载成谱</h3><span class="mono dim" id="resultMeta">—</span></header>
+            <div class="downloads" id="downloads"></div>
+          </section>
+
+          <section class="card refine" id="refineCard" hidden>
+            <header><h3>局部重写</h3><span class="mono dim" id="selSummary">0 个区域</span></header>
+            <p class="hint">全曲条拖动框选，左侧拖红线微调（按住 <kbd>Alt</kbd> 取消吸附）。</p>
+            <ol class="sel-list" id="selList"></ol>
+            <div class="refine-actions">
+              <button type="button" class="ghost sm" id="clearSelBtn">清空</button>
+              <button type="button" class="ghost sm" id="retryLastBtn" hidden title="复用上一次重写的选区重新生成">重试上次选区</button>
+              <button type="button" class="cta sm" id="refineBtn" disabled><span>重写选区</span></button>
+            </div>
+          </section>
+
+          <section class="card versions" id="versionsCard" hidden>
+            <header><h3>版本对比</h3><span class="mono dim" id="versionsMeta"></span></header>
+            <ol class="version-list" id="versionList"></ol>
+          </section>
+        </div>
+      </section>
+
+      <footer class="foot mono">
+        <span>gap·fill studio</span>
+        <span>osu!mania 4K AI Chart Completion</span>
+      </footer>
+    </div>
+  </div>
+
+  <!-- ░░ Tutorial Modal ░░ -->
+  <div class="modal" id="guideModal" hidden role="dialog" aria-modal="true" aria-label="使用教程">
+    <div class="modal-card guide-card">
+      <div class="modal-head">
+        <h3>使用教程</h3>
+        <button type="button" class="x-btn" id="guideClose" aria-label="关闭">×</button>
+      </div>
+      <div class="guide-body">
+        <section>
+          <h4><span class="mono">01</span> 导入谱面</h4>
+          <p>拖入 <code>.mcz</code>、<code>.osz</code> 或 <code>.osu</code>，左侧显示现有物件，按 <kbd>Space</kbd> 试听。</p>
+        </section>
+        <section>
+          <h4><span class="mono">02</span> 补全空段</h4>
+          <p>默认自动检测空段（可调阈值），也可切到<b>手动指定</b>自选区间。米白色为原谱，亮绿色为新生成。</p>
+        </section>
+        <section>
+          <h4><span class="mono">03</span> 局部重写</h4>
+          <ul>
+            <li><b>全曲条</b>：拖动框选重写区或调整左右边界，右键删除。</li>
+            <li><b>左侧谱面</b>：拖动红线微调起止拍点（按住 <kbd>Alt</kbd> 取消吸附），点「框选」或 <kbd>Shift</kbd>+拖动新建，右键选区可取消。</li>
+            <li><b>版本对比</b>：每次重写保留旧版，可在右侧切换或重试。</li>
+          </ul>
+        </section>
+        <section>
+          <h4><span class="mono">04</span> 导出</h4>
+          <p>右侧直接下载 <code>.mcz</code>、<code>.osz</code> 或 <code>.osu</code>。</p>
+        </section>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="cta sm" id="guideOk"><span>知道了</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ░░ Shortcuts Modal ░░ -->
+  <div class="modal" id="keysModal" hidden role="dialog" aria-modal="true" aria-label="快捷键">
+    <div class="modal-card keys-card">
+      <div class="modal-head">
+        <h3>快捷键</h3>
+        <button type="button" class="x-btn" id="keysClose" aria-label="关闭">×</button>
+      </div>
+      <dl>
+        <div><dt><kbd>Space</kbd></dt><dd>播放 / 暂停</dd></div>
+        <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>快退 / 快进 1s（Shift 为 5s）</dd></div>
+        <div><dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>缩放谱面</dd></div>
+        <div><dt>滚轮</dt><dd>滚动时间；Ctrl + 滚轮缩放</dd></div>
+        <div><dt>拖动边界线</dt><dd>调整区间边界（Alt 取消吸附）</dd></div>
+        <div><dt><kbd>Shift</kbd> + 拖动</dt><dd>左侧谱面框选区间</dd></div>
+        <div><dt>右键选区</dt><dd>取消当前选区</dd></div>
+        <div><dt><kbd>H</kbd></dt><dd>开关打击音</dd></div>
+        <div><dt><kbd>F</kbd></dt><dd>开关自动跟随</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd>清空选区 / 关闭弹窗</dd></div>
+        <div><dt><kbd>Ctrl</kbd> + <kbd>↵</kbd></dt><dd>开始补全</dd></div>
+      </dl>
+      <div class="modal-foot">
+        <button type="button" class="ghost sm" id="keysOk">好的</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="region-tip mono" id="regionTip" hidden>右键取消当前区域</div>
+  <div class="dropveil" id="dropveil" aria-hidden="true"><span>松手载入谱面</span></div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+  <script src="/static/beat_grid.js"></script>
+  <script src="/static/studio/studio.js?v=25"></script>
+</body>
+</html>

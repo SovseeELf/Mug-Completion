@@ -1,0 +1,884 @@
+import logging
+import copy
+import sys
+
+import excepthook  # noqa
+import os.path
+import uuid
+from functools import reduce
+from pathlib import Path
+import random
+
+import hydra
+import torch
+from accelerate.utils import set_seed
+from omegaconf import OmegaConf, DictConfig
+from slider import Beatmap
+from transformers.utils import cached_file, is_flash_attn_2_available
+from importlib import metadata
+from packaging.version import Version
+
+import osu_diffusion
+import routed_pickle
+from config import InferenceConfig
+from diffusion_pipeline import DiffisionPipeline
+from osuT5.osuT5.config import TrainConfig
+from osuT5.osuT5.dataset.data_utils import events_of_type, TIMING_TYPES, merge_events, load_audio_file, \
+    MILISECONDS_PER_SECOND
+from osuT5.osuT5.inference import Preprocessor, Processor, Postprocessor, BeatmapConfig, GenerationConfig, \
+    generation_config_from_beatmap, beatmap_config_from_beatmap, background_line
+from osuT5.osuT5.inference.server import InferenceClient
+from osuT5.osuT5.inference.super_timing_generator import SuperTimingGenerator
+from osuT5.osuT5.model import Mapperatorinator
+from osuT5.osuT5.tokenizer import ContextType
+from osuT5.osuT5.utils import load_model_loaders, resolve_model_checkpoint_path
+from osu_diffusion import DiT_models
+from osu_diffusion.config import DiffusionTrainConfig
+
+
+def get_default_logger():
+    logger = logging.getLogger(__name__)
+    logger.setLevel(logging.INFO)
+    handler = logging.StreamHandler(sys.stdout)
+    formatter = logging.Formatter('%(message)s')
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+    logger.propagate = False
+    return logger
+
+
+def assert_package_version(package_name: str, required_version: str):
+    required_version = Version(required_version)
+    try:
+        installed_version = Version(metadata.version(package_name))
+    except metadata.PackageNotFoundError as e:
+        raise RuntimeError(
+            f"Missing dependency: '{package_name}' is not installed. "
+            "Please install requirements.txt."
+        ) from e
+
+    assert installed_version >= required_version, (
+        f"{package_name}>={required_version} is required, but {installed_version} is installed. "
+        f"Please install requirements.txt."
+    )
+
+
+def assert_package_versions():
+    assert_package_version("transformers", "4.57.3")
+
+
+def setup_inference_environment(seed: int):
+    assert_package_versions()
+    torch.set_grad_enabled(False)
+    torch.set_float32_matmul_precision('high')
+    set_seed(seed)
+
+
+def compile_device_and_seed(args: InferenceConfig, verbose=True):
+    message = None
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            message = "Using CUDA for inference (auto-selected)."
+            args.device = "cuda"
+        elif torch.mps.is_available():
+            message = "Using MPS for inference (auto-selected)."
+            args.device = "mps"
+        else:
+            message = "Using CPU for inference (auto-selected fallback)."
+            args.device = "cpu"
+    elif args.device != "cpu":
+        if args.device == "cuda":
+            if not torch.cuda.is_available():
+                message = "CUDA is not available. Falling back to CPU."
+                args.device = "cpu"
+        elif args.device == "mps":
+            if not torch.mps.is_available():
+                message = "MPS is not available. Falling back to CPU."
+                args.device = "cpu"
+        else:
+            message = f"Requested device '{args.device}' not available. Falling back to CPU."
+            args.device = "cpu"
+
+    if verbose and message is not None:
+        print(message)
+
+    message = None
+    if args.attn_implementation == "auto":
+        if args.precision in ("bf16", "fp16") and args.device == "cuda" and is_flash_attn_2_available():
+            message = "Using Flash Attention for attention (auto-selected)."
+            args.attn_implementation = "flash_attention_2"
+        else:
+            message = "Using SDPA for attention (auto-selected)."
+            args.attn_implementation = "sdpa"
+    elif args.attn_implementation == "flash_attention_2":
+        if not is_flash_attn_2_available():
+            message = "Flash Attention is not available. Falling back to SDPA."
+            args.attn_implementation = "sdpa"
+        elif args.precision not in ("bf16", "fp16") or args.device != "cuda":
+            message = "Flash Attention requires bf16/fp16 precision and CUDA device. Falling back to SDPA."
+            args.attn_implementation = "sdpa"
+
+    if verbose and message is not None:
+        print(message)
+
+    if args.seed is None:
+        args.seed = random.randint(0, 2 ** 16)
+        if verbose:
+            print(f"Random seed: {args.seed}")
+
+
+def compile_paths(args: InferenceConfig):
+    # Convert paths to Path objects for easier manipulation
+    beatmap_path = Path(args.beatmap_path) if args.beatmap_path else None
+    output_path = Path(args.output_path) if args.output_path else None
+    audio_path = Path(args.audio_path) if args.audio_path else None
+
+    # Case 1: Beatmap path is provided - autofill audio and output
+    if beatmap_path:
+        if not beatmap_path.exists():
+            raise ValueError(f"Beatmap file not found: {beatmap_path}")
+        elif not beatmap_path.suffix.lower() == '.osu':
+            raise ValueError(f"Beatmap file must have .osu extension: {beatmap_path}")
+
+        try:
+            beatmap = Beatmap.from_path(beatmap_path)
+
+            # Autofill audio path if empty
+            if not audio_path and beatmap.audio_filename:
+                audio_path = beatmap_path.parent / beatmap.audio_filename
+
+            # Autofill output path if empty
+            if not output_path:
+                output_path = beatmap_path.parent
+
+        except Exception as e:
+            raise ValueError(f"Error reading beatmap file: {e}")
+
+    # Case 2: Audio path is provided but no output path - autofill output
+    elif audio_path and audio_path.exists() and not output_path:
+        output_path = audio_path.parent
+
+    # Validate all paths
+    valid_audio_extensions = {'.mp3', '.wav', '.ogg', '.m4a', '.flac'}
+    if not audio_path:
+        raise ValueError("Audio file path is required.")
+    elif not audio_path.exists():
+        raise ValueError(f"Audio file not found: {audio_path}")
+    elif audio_path.suffix.lower() not in valid_audio_extensions:
+        raise ValueError(
+            f"Audio file must have one of the following extensions: {', '.join(valid_audio_extensions)}: {audio_path}")
+
+    # Update args
+    args.audio_path = str(audio_path) if audio_path else ""
+    args.output_path = str(output_path) if output_path else ""
+    args.beatmap_path = str(beatmap_path) if beatmap_path else ""
+
+
+def compile_args_from_beatmap(args: InferenceConfig, verbose=True):
+    beatmap_path = Path(args.beatmap_path)
+    beatmap = Beatmap.from_path(beatmap_path)
+
+    if beatmap.mode not in args.train.data.gamemodes and (any(
+            c in [ContextType.MAP, ContextType.GD, ContextType.NO_HS] for c in args.in_context) or args.add_to_beatmap or args.fill_to_beatmap):
+        raise ValueError(
+            f"Reference beatmap mode {beatmap.mode} is not supported by the model. Supported modes: {args.train.data.gamemodes}")
+
+    if verbose:
+        print(f"Using metadata from beatmap: {beatmap.display_name}")
+    generation_config = generation_config_from_beatmap(beatmap, beatmap_path)
+    beatmap_config = beatmap_config_from_beatmap(beatmap)
+
+    beatmap_args = {
+        "gamemode": generation_config.gamemode,
+        "beatmap_id": generation_config.beatmap_id,
+        "difficulty": generation_config.difficulty,
+        "mapper_id": generation_config.mapper_id,
+        "descriptors": generation_config.descriptors,
+        "hp_drain_rate": generation_config.hp_drain_rate,
+        "circle_size": generation_config.circle_size,
+        "overall_difficulty": generation_config.overall_difficulty,
+        "approach_rate": generation_config.approach_rate,
+        "slider_multiplier": generation_config.slider_multiplier,
+        "slider_tick_rate": generation_config.slider_tick_rate,
+        "hitsounded": generation_config.hitsounded,
+        "keycount": generation_config.keycount,
+        "hold_note_ratio": generation_config.hold_note_ratio,
+        "scroll_speed_ratio": generation_config.scroll_speed_ratio,
+        "bpm": beatmap_config.bpm,
+        "offset": beatmap_config.offset,
+        "title": beatmap_config.title,
+        "title_unicode": beatmap_config.title_unicode,
+        "artist": beatmap_config.artist,
+        "artist_unicode": beatmap_config.artist_unicode,
+        "creator": beatmap_config.creator,
+        "version": beatmap_config.version,
+        "source": beatmap_config.source,
+        "background": str(beatmap_path.parent / beatmap.background) if beatmap.background else None,
+        "preview_time": beatmap_config.preview_time,
+    }
+
+    for key, value in beatmap_args.items():
+        if getattr(args, key) is None and value is not None:
+            setattr(args, key, value)
+            if verbose:
+                print(f"Using beatmap {key} {value}")
+
+
+def compile_default_args(args: InferenceConfig, verbose=True):
+    # Populate fair defaults for any inherited args that need to be filled
+    default_args = {
+        "gamemode": 0,
+        "hitsounded": True,
+        "keycount": 4,
+        "hp_drain_rate": 5,
+        "circle_size": 4,
+        "overall_difficulty": 8,
+        "approach_rate": 9,
+        "slider_multiplier": 1.4,
+        "slider_tick_rate": 1,
+        "bpm": 120,
+        "offset": 0,
+        "title": "Unknown Title",
+        "artist": "Unknown Artist",
+        "creator": "Mapperatorinator",
+        "version": "Mapperatorinator",
+        "source": "",
+        "preview_time": -1,
+    }
+
+    for key, value in default_args.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+            if verbose:
+                print(f"Using default {key} {value}")
+
+
+def get_tags_dict(args: DictConfig | InferenceConfig):
+    return dict(
+        model=args.model_path,
+        lora=args.lora_path,
+        lookback=args.lookback,
+        lookahead=args.lookahead,
+        beatmap_id=args.beatmap_id,
+        difficulty=args.difficulty,
+        mapper_id=args.mapper_id,
+        year=args.year,
+        hitsounded=args.hitsounded,
+        hold_note_ratio=args.hold_note_ratio,
+        scroll_speed_ratio=args.scroll_speed_ratio,
+        descriptors=f"\"[{','.join(args.descriptors)}]\"" if args.descriptors else None,
+        negative_descriptors=f"\"[{','.join(args.negative_descriptors)}]\"" if args.negative_descriptors else None,
+        timing_leniency=args.timing_leniency,
+        seed=args.seed,
+        add_to_beatmap=args.add_to_beatmap,
+        start_time=args.start_time,
+        end_time=args.end_time,
+        in_context=f"[{','.join(ctx.value.upper() if isinstance(ctx, ContextType) else ctx for ctx in args.in_context)}]",
+        cfg_scale=args.cfg_scale,
+        temperature=args.temperature,
+        timing_temperature=args.timing_temperature,
+        mania_column_temperature=args.mania_column_temperature,
+        taiko_hit_temperature=args.taiko_hit_temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        parallel=args.parallel,
+        do_sample=args.do_sample,
+        num_beams=args.num_beams,
+        super_timing=args.super_timing,
+        timer_num_beams=args.timer_num_beams,
+        timer_bpm_threshold=args.timer_bpm_threshold,
+        timer_cfg_scale=args.timer_cfg_scale,
+        timer_iterations=args.timer_iterations,
+        generate_positions=args.generate_positions,
+        diff_cfg_scale=args.diff_cfg_scale,
+        max_seq_len=args.max_seq_len,
+        overlap_buffer=args.overlap_buffer,
+    )
+
+
+def compile_derived_args(args: InferenceConfig):
+    # Any args that can be derived from other args
+    derived_args = {
+        "title_unicode": args.title,
+        "artist_unicode": args.artist,
+    }
+
+    for key, value in derived_args.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+
+    if args.tags is None:
+        # Create tags that describes args
+        tags = get_tags_dict(args)
+        # Filter to all non-default values
+        defaults = get_tags_dict(OmegaConf.load("configs/inference/default.yaml"))
+        tags = {k: v for k, v in tags.items() if v != defaults[k]}
+        # To string separated by spaces
+        args.tags = " ".join(f"{k}={v}" for k, v in tags.items())
+
+
+def compile_args(args: InferenceConfig, verbose=True):
+    """Validates and populates missing args."""
+    compile_device_and_seed(args, verbose=verbose)
+    compile_paths(args)
+
+    if args.beatmap_path:
+        compile_args_from_beatmap(args, verbose=verbose)
+    else:
+        compile_default_args(args, verbose=verbose)
+
+    compile_derived_args(args)
+
+
+def get_config(args: InferenceConfig):
+    # Set defaults for generation config that does not allow an unknown value
+    return GenerationConfig(
+        gamemode=args.gamemode,
+        beatmap_id=args.beatmap_id,
+        difficulty=args.difficulty,
+        mapper_id=args.mapper_id,
+        year=args.year,
+        hitsounded=args.hitsounded,
+        hp_drain_rate=args.hp_drain_rate,
+        circle_size=args.circle_size,
+        overall_difficulty=args.overall_difficulty,
+        approach_rate=args.approach_rate,
+        slider_multiplier=args.slider_multiplier,
+        slider_tick_rate=args.slider_tick_rate,
+        keycount=args.keycount,
+        hold_note_ratio=args.hold_note_ratio,
+        scroll_speed_ratio=args.scroll_speed_ratio,
+        descriptors=args.descriptors,
+        negative_descriptors=args.negative_descriptors,
+    ), BeatmapConfig(
+        title=args.title,
+        title_unicode=args.title_unicode,
+        artist=args.artist,
+        artist_unicode=args.artist_unicode,
+        audio_filename=Path(args.audio_path).name,
+        hp_drain_rate=args.hp_drain_rate,
+        circle_size=(args.keycount if args.gamemode == 3 else args.circle_size) or 4,
+        overall_difficulty=args.overall_difficulty,
+        approach_rate=args.approach_rate,
+        slider_multiplier=args.slider_multiplier,
+        slider_tick_rate=args.slider_tick_rate,
+        creator=args.creator,
+        version=args.version,
+        source=args.source,
+        tags=args.tags,
+        background_line=background_line(args.background),
+        preview_time=args.preview_time,
+        bpm=args.bpm,
+        offset=args.offset,
+        mode=args.gamemode,
+    )
+
+
+def supports_explicit_timing_output(args: InferenceConfig) -> bool:
+    return any(ContextType.TIMING in context_type["out"] for context_type in args.train.data.context_types)
+
+
+def should_generate_timing_context(args: InferenceConfig, output_type: list[ContextType]) -> bool:
+    has_empty_or_none_context = len(args.in_context) == 0 or ContextType.NONE in args.in_context
+    return has_empty_or_none_context and supports_explicit_timing_output(args) and any(
+        context_type in output_type for context_type in [ContextType.TIMING, ContextType.MAP]
+    )
+
+
+def should_load_separate_timing_model(args: InferenceConfig, output_type: list[ContextType] | None = None) -> bool:
+    output_type = args.output_type if output_type is None else output_type
+    needs_generated_timing = (
+        args.super_timing and (len(args.in_context) == 0 or ContextType.NONE in args.in_context)
+    ) or should_generate_timing_context(args, output_type)
+
+    if not needs_generated_timing:
+        return False
+
+    current_ckpt_path, current_subfolder = resolve_model_checkpoint_path(
+        args.model_path,
+        gamemode=args.gamemode,
+        auto_select_gamemode_model=args.auto_select_gamemode_model,
+    )
+    base_ckpt_path, base_subfolder = resolve_model_checkpoint_path(
+        args.model_path,
+        gamemode=args.gamemode,
+        auto_select_gamemode_model=False,
+    )
+
+    return current_ckpt_path != base_ckpt_path or current_subfolder != base_subfolder
+
+
+def generate(
+        args: InferenceConfig,
+        *,
+        audio_path: str = None,
+        beatmap_path: str = None,
+        output_path: str = None,
+        generation_config: GenerationConfig,
+        beatmap_config: BeatmapConfig,
+        model: Mapperatorinator | InferenceClient,
+        tokenizer,
+        timing_model: Mapperatorinator | InferenceClient | None = None,
+        timing_tokenizer=None,
+        diff_model=None,
+        diff_tokenizer=None,
+        refine_model=None,
+        verbose=True,
+        logger=None,
+        control_text=None,
+        timing_override=None,
+        completion=None,
+):
+    audio_path = args.audio_path if audio_path is None else audio_path
+    beatmap_path = args.beatmap_path if beatmap_path is None else beatmap_path
+    output_path = args.output_path if output_path is None else output_path
+    logger = get_default_logger() if logger is None else logger.getChild(__name__)
+
+    # Do some validation
+    if not Path(audio_path).exists() or not Path(audio_path).is_file():
+        raise FileNotFoundError(f"Provided audio file path does not exist: {audio_path}")
+    if beatmap_path:
+        beatmap_path_obj = Path(beatmap_path)
+        if not beatmap_path_obj.exists() or not beatmap_path_obj.is_file():
+            raise FileNotFoundError(f"Provided beatmap file path does not exist: {beatmap_path}")
+        # Validate beatmap file type
+        if beatmap_path_obj.suffix.lower() != '.osu':
+            raise ValueError(f"Beatmap file must have .osu extension: {beatmap_path}")
+
+    if args.fill_to_beatmap and (args.start_time is None or args.end_time is None):
+        raise ValueError("fill_to_beatmap requires both start_time and end_time to define the gap.")
+
+    preprocessor = Preprocessor(args, parallel=args.parallel)
+    processor = Processor(args, model, tokenizer)
+    postprocessor = Postprocessor(args, logger=logger)
+
+    audio = preprocessor.load(audio_path)
+    sequences = preprocessor.segment(audio)
+    extra_in_context = {}
+    output_type = args.output_type.copy()
+    timing_model = model if timing_model is None else timing_model
+    timing_tokenizer = tokenizer if timing_tokenizer is None else timing_tokenizer
+
+    # Auto generate timing if not provided in in_context and required for the model and this output_type
+    timing_events, timing_times, timing = None, None, None
+    if timing_override is not None:
+        timing = copy.deepcopy(timing_override)
+        extra_in_context[ContextType.TIMING] = timing
+        if ContextType.TIMING in output_type:
+            output_type.remove(ContextType.TIMING)
+    elif args.super_timing and (len(args.in_context) == 0 or ContextType.NONE in args.in_context):
+        super_timing_generator = SuperTimingGenerator(args, timing_model, timing_tokenizer)
+        timing_events, timing_times = super_timing_generator.generate(audio, generation_config, verbose=verbose)
+        timing = postprocessor.generate_timing(timing_events)
+        extra_in_context[ContextType.TIMING] = timing
+        if ContextType.TIMING in output_type:
+            output_type.remove(ContextType.TIMING)
+    elif should_generate_timing_context(args, output_type):
+        # Generate timing context with the base model and reuse it for the main generation pass.
+        timing_processor = Processor(args, timing_model, timing_tokenizer)
+        timing_events, timing_times = timing_processor.generate(
+            sequences=sequences,
+            generation_config=generation_config,
+            in_context=[ContextType.NONE],
+            out_context=[ContextType.TIMING],
+            verbose=verbose,
+        )[0]
+        timing_events, timing_times = events_of_type(timing_events, timing_times, TIMING_TYPES)
+        timing = postprocessor.generate_timing(timing_events)
+        extra_in_context[ContextType.TIMING] = timing
+        if ContextType.TIMING in output_type:
+            output_type.remove(ContextType.TIMING)
+    elif ContextType.TIMING in args.in_context or (
+            args.train.data.add_timing and any(t in args.in_context for t in [ContextType.GD, ContextType.NO_HS])):
+        # Exact timing is provided in the other beatmap, so we don't need to generate it
+        timing = [tp for tp in Beatmap.from_path(Path(beatmap_path)).timing_points if tp.parent is None]
+
+    # Generate beatmap
+    native_hold_options = (dict(native_hold_repairs=completion.hold_repairs)
+                           if completion is not None else {})
+    if len(output_type) > 0:
+        result = processor.generate(
+            sequences=sequences,
+            generation_config=generation_config,
+            in_context=args.in_context,
+            out_context=output_type,
+            beatmap_path=beatmap_path,
+            extra_in_context=extra_in_context,
+            verbose=verbose,
+            control_text=control_text,
+            **({'completion': completion} if completion is not None else {}),
+        )
+
+        events, _ = reduce(merge_events, result)
+
+        if timing is None and (ContextType.TIMING in args.output_type or args.train.data.add_timing):
+            timing = postprocessor.generate_timing(events)
+
+        # Resnap timing events
+        if args.resnap_events and timing is not None:
+            if completion is not None:
+                native_hold_options["unsnapped_events"] = events
+            events = postprocessor.resnap_events(events, timing)
+    else:
+        events = timing_events
+
+    # Generate positions with diffusion
+    if args.generate_positions and args.gamemode in [0, 2] and ContextType.MAP in output_type:
+        diffusion_pipeline = DiffisionPipeline(args, diff_model, diff_tokenizer, refine_model)
+        events = diffusion_pipeline.generate(
+            events=events,
+            generation_config=generation_config,
+            timing=timing,
+            verbose=verbose,
+        )
+
+    result = postprocessor.generate(
+        events=events,
+        beatmap_config=beatmap_config,
+        timing=timing,
+        **native_hold_options,
+    )
+
+    if args.add_to_beatmap or args.fill_to_beatmap:
+        result = postprocessor.add_to_beatmap(result, beatmap_path)
+        if verbose:
+            logger.info(f"Merged generated content with reference beatmap")
+
+    result_path = None
+    osz_path = None
+
+    if output_path is not None and output_path != "":
+        if args.add_to_beatmap and args.overwrite_reference_beatmap:
+            result_path = beatmap_path
+        else:
+            result_path = os.path.join(output_path, f"beatmap{str(uuid.uuid4().hex)}.osu")
+        postprocessor.write_result(result, result_path)
+        if verbose:
+            logger.info(f"Generated beatmap saved to {result_path}")
+
+    if args.export_osz:
+        osz_path = os.path.join(output_path, f"beatmap{str(uuid.uuid4().hex)}.osz")
+        postprocessor.export_osz(result_path, audio_path, osz_path, args.background)
+        if verbose:
+            logger.info(f"Generated .osz saved to {osz_path}")
+
+    return result, result_path, osz_path
+
+
+def load_model_with_server(ckpt_path: str | Path | None, t5_args: TrainConfig, device, max_batch_size: int = 8,
+                           use_server: bool = False, precision: str = "fp32", attn_implementation: str = "sdpa",
+                           eval_mode: bool = True, lora_path=None, gamemode: int | None = None,
+                           auto_select_gamemode_model: bool = True):
+    if ckpt_path and (Path(ckpt_path)/'base_manifest.json').is_file():
+        if use_server or lora_path is not None:
+            raise ValueError('Complete paired adapters require in-process inference without a separate LoRA')
+        from osuT5.osuT5.utils.paired_context_checkpoint import load_paired_adapter_checkpoint
+        _,model,tokenizer=load_paired_adapter_checkpoint(ckpt_path,device=str(device),precision=precision,
+            attn_implementation=attn_implementation)
+        if not eval_mode: model.train()
+        return model,tokenizer
+    model_loader, tokenizer_loader = load_model_loaders(
+        ckpt_path=ckpt_path,
+        t5_args=t5_args,
+        device=device,
+        precision=precision,
+        attn_implementation=attn_implementation,
+        eval_mode=eval_mode,
+        pickle_module=routed_pickle,
+        lora_path=lora_path,
+        gamemode=gamemode,
+        auto_select_gamemode_model=auto_select_gamemode_model,
+    )
+
+    return InferenceClient(
+        model_loader,
+        tokenizer_loader,
+        max_batch_size=max_batch_size,
+        socket_path=get_server_address(
+            ckpt_path,
+            gamemode=gamemode,
+            auto_select_gamemode_model=auto_select_gamemode_model,
+        ),
+    ) if use_server else model_loader(), tokenizer_loader()
+
+
+def get_server_address(
+        ckpt_path_str: str | Path | None,
+        gamemode: int | None = None,
+        auto_select_gamemode_model: bool = True,
+):
+    """
+    Get a valid socket address for the OS and model version.
+    """
+    resolved_ckpt_path, subfolder = resolve_model_checkpoint_path(
+        ckpt_path_str,
+        gamemode=gamemode,
+        auto_select_gamemode_model=auto_select_gamemode_model,
+    )
+    ckpt_path_str = "" if not resolved_ckpt_path else (resolved_ckpt_path.as_posix() if isinstance(resolved_ckpt_path, Path) else str(resolved_ckpt_path))
+    if subfolder:
+        ckpt_path_str = f"{ckpt_path_str}/{subfolder}"
+    ckpt_path_str = ckpt_path_str.replace(" ", "_").replace("/", "_").replace("\\", "_").replace(".", "_")
+    # Check if the OS supports Unix sockets
+    if os.name == 'posix':
+        # Use a Unix socket for Linux and macOS
+        return f"/tmp/{ckpt_path_str}.sock"
+    else:
+        # Use a Windows named pipe
+        return fr"\\.\pipe\{ckpt_path_str}"
+
+
+def load_diff_model(
+        ckpt_path,
+        diff_args: DiffusionTrainConfig,
+        device,
+):
+    if not os.path.exists(ckpt_path) and ckpt_path != "":
+        tokenizer_file = cached_file(ckpt_path, "tokenizer.pkl")
+        model_file = cached_file(ckpt_path, "model_ema.pkl")
+    else:
+        ckpt_path = Path(ckpt_path)
+        tokenizer_file = ckpt_path / "tokenizer.pkl"
+        model_file = ckpt_path / "model_ema.pkl"
+
+    tokenizer_state = torch.load(tokenizer_file, pickle_module=routed_pickle, weights_only=False)
+    tokenizer = osu_diffusion.utils.tokenizer.Tokenizer()
+    tokenizer.load_state_dict(tokenizer_state)
+
+    ema_state = torch.load(model_file, pickle_module=routed_pickle, weights_only=False, map_location=device)
+    model = DiT_models[diff_args.model.model](
+        context_size=diff_args.model.context_size,
+        class_size=tokenizer.num_tokens,
+    ).to(device)
+    model.load_state_dict(ema_state)
+    model.eval()  # important!
+    return model, tokenizer
+
+
+def detect_holes(beatmap_path: str, threshold_ms: int, song_length_ms: float) -> list[list[int]]:
+    """Find note-free gaps in a half-finished beatmap that count as 'holes'.
+
+    A hole is a time span where no note is active, longer than `threshold_ms`.
+    Includes the intro (before the first note) and outro (after the last note).
+    """
+    beatmap = Beatmap.from_path(beatmap_path)
+    intervals = []
+    for ho in beatmap.hit_objects(stacking=False):
+        head = round(ho.time.total_seconds() * 1000)
+        end = round(ho.end_time.total_seconds() * 1000) if hasattr(ho, "end_time") else head
+        intervals.append((head, end))
+    intervals.sort()
+
+    holes = []
+    prev_end = 0
+    for head, end in intervals:
+        if head - prev_end > threshold_ms:
+            holes.append([prev_end, head])
+        if end > prev_end:
+            prev_end = end
+
+    if song_length_ms - prev_end > threshold_ms:
+        holes.append([prev_end, int(song_length_ms)])
+    return holes
+
+
+def generate_all_holes(
+        args: InferenceConfig,
+        *,
+        generation_config: GenerationConfig,
+        beatmap_config: BeatmapConfig,
+        model: Mapperatorinator | InferenceClient,
+        tokenizer,
+        timing_model=None,
+        timing_tokenizer=None,
+        diff_model=None,
+        diff_tokenizer=None,
+        refine_model=None,
+        verbose=True,
+        logger=None,
+        progress_callback=None,
+        cancellation_event=None,
+        refinement_context=None,
+        text_condition=None,
+):
+    """Fill every hole in a half-finished beatmap, left to right, in a single run.
+
+    Holes come from `args.holes` (explicit) or are auto-detected via `detect_holes`.
+    Each hole is filled with the standard single-hole path, and the merged result is
+    used as the reference for the next hole (progressive completion).
+
+    In FIM mode (args.train.data.fim_mode) a dedicated fill-in-the-middle path
+    is used instead: the model sees REAL chart tokens on both sides of each
+    chunk (<PRE> ... <SUF> ... <MID>) and generates the hole content directly.
+
+    When supplied, `progress_callback` receives FIM chunk updates and one
+    update per generated token, with note preview deltas once event groups are
+    complete.
+    """
+    # ---- FIM path ----
+    if getattr(args.train.data, "fim_mode", False):
+        from osuT5.osuT5.inference.fim_generate import FIMGenerationCancelled, fim_fill
+        from slider import Beatmap as _BM
+
+        events, event_times = fim_fill(
+            args, args.beatmap_path, model, tokenizer, logger=logger,
+            progress_callback=progress_callback,
+            cancellation_event=cancellation_event,
+            refinement_context=refinement_context,
+            text_condition=text_condition,
+        )
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise FIMGenerationCancelled("FIM generation was stopped before finalization")
+        # timing for postprocessing: reuse the reference beatmap's red lines
+        postprocessor = Postprocessor(args, logger=logger)
+        timing = [tp for tp in _BM.from_path(args.beatmap_path).timing_points if tp.parent is None]
+        contract = int(getattr(args.train.data, 'fim_stream_contract_version', 1))
+        guard_resnap = (contract >= 2
+                        or getattr(args.train.data, 'fim_generation_mode', 'saved') == 'p10_row')
+        raw_result = (postprocessor.generate(events=events, beatmap_config=beatmap_config, timing=copy.deepcopy(timing))
+                      if guard_resnap else None)
+        if args.resnap_events and timing is not None:
+            events = postprocessor.resnap_events(events, timing)
+        result = postprocessor.generate(
+            events=events,
+            beatmap_config=beatmap_config,
+            timing=timing,
+        )
+        from osuT5.osuT5.inference.fim_generate import merge_fim_result, select_safe_resnap_result, output_note_diagnostics
+        if guard_resnap:
+            result = select_safe_resnap_result(raw_result, result, args.holes, args.fim_diagnostics)
+        original = Path(args.beatmap_path).read_text(encoding="utf-8-sig")
+        if refinement_context is not None:
+            from webui_refinement import merge_refinement_text
+            result, report = merge_refinement_text(refinement_context, result)
+            args.fim_refinement_report = report
+        else:
+            result = merge_fim_result(original, result, args.holes)
+        if guard_resnap:
+            for item in args.fim_diagnostics:
+                final_count = output_note_diagnostics(result, item['hole'])['heads']
+                item.update(final_generated_notes=final_count,
+                            filtered_notes=max(0, item.get('selected_notes', final_count) - final_count))
+        result_path = os.path.join(args.output_path or os.path.dirname(args.beatmap_path),
+                                   f"beatmap{str(uuid.uuid4().hex)}.osu")
+        postprocessor.write_result(result, result_path)
+        if verbose:
+            print(f"FIM filled beatmap saved to {result_path}")
+        return result_path, result_path, None
+
+    audio = load_audio_file(args.audio_path, args.train.data.sample_rate, normalize=args.train.data.normalize_audio)
+    song_length_ms = len(audio) / args.train.data.sample_rate * MILISECONDS_PER_SECOND
+
+    if args.holes:
+        holes = [list(h) for h in args.holes]
+    else:
+        holes = detect_holes(args.beatmap_path, args.hole_gap_threshold, song_length_ms)
+
+    if not holes:
+        print("No holes detected. Nothing to fill.")
+        return None, None, None
+
+    print(f"Detected {len(holes)} hole(s): {holes}")
+
+    current_beatmap = args.beatmap_path
+    final_path = None
+    for i, (start, end) in enumerate(holes):
+        print(f"Filling hole {i + 1}/{len(holes)}: [{start}, {end}] ms")
+        args.start_time = int(start)
+        args.end_time = int(end)
+        args.fill_to_beatmap = True
+        _, result_path, _ = generate(
+            args,
+            beatmap_path=current_beatmap,
+            generation_config=generation_config,
+            beatmap_config=beatmap_config,
+            model=model,
+            tokenizer=tokenizer,
+            timing_model=timing_model,
+            timing_tokenizer=timing_tokenizer,
+            diff_model=diff_model,
+            diff_tokenizer=diff_tokenizer,
+            refine_model=refine_model,
+            verbose=verbose,
+            logger=logger,
+        )
+        if result_path:
+            current_beatmap = result_path
+            final_path = result_path
+
+    return current_beatmap, final_path, None
+
+
+@hydra.main(config_path="configs/inference", config_name="v32", version_base="1.1")
+def main(args: InferenceConfig):
+    args = OmegaConf.to_object(args) if isinstance(args, DictConfig) else args
+    compile_args(args)
+    setup_inference_environment(args.seed)
+
+    model, tokenizer = load_model_with_server(args.model_path, args.train, args.device,
+                                              max_batch_size=args.max_batch_size, use_server=args.use_server,
+                                              precision=args.precision, attn_implementation=args.attn_implementation,
+                                              lora_path=args.lora_path, gamemode=args.gamemode,
+                                              auto_select_gamemode_model=args.auto_select_gamemode_model)
+
+    timing_model, timing_tokenizer = None, None
+    if should_load_separate_timing_model(args):
+        print("Using base model for timing generation.")
+        timing_model, timing_tokenizer = load_model_with_server(
+            args.model_path,
+            args.train,
+            args.device,
+            max_batch_size=args.max_batch_size,
+            use_server=args.use_server,
+            precision=args.precision,
+            attn_implementation=args.attn_implementation,
+            lora_path=args.lora_path,
+            gamemode=args.gamemode,
+            auto_select_gamemode_model=False,
+        )
+
+    diff_model, diff_tokenizer, refine_model = None, None, None
+    if args.generate_positions:
+        diff_model, diff_tokenizer = load_diff_model(args.diff_ckpt, args.diffusion, args.device)
+
+        if os.path.exists(args.diff_refine_ckpt):
+            refine_model = load_diff_model(args.diff_refine_ckpt, args.diffusion, args.device)[0]
+
+        if args.compile:
+            diff_model.forward = torch.compile(diff_model.forward, mode="reduce-overhead", fullgraph=True)
+
+    generation_config, beatmap_config = get_config(args)
+
+    if args.fill_all_holes:
+        if not args.beatmap_path:
+            raise ValueError("fill_all_holes requires beatmap_path to identify holes.")
+        return generate_all_holes(
+            args,
+            generation_config=generation_config,
+            beatmap_config=beatmap_config,
+            model=model,
+            tokenizer=tokenizer,
+            timing_model=timing_model,
+            timing_tokenizer=timing_tokenizer,
+            diff_model=diff_model,
+            diff_tokenizer=diff_tokenizer,
+            refine_model=refine_model,
+        )
+
+    return generate(
+        args,
+        generation_config=generation_config,
+        beatmap_path=args.beatmap_path,
+        beatmap_config=beatmap_config,
+        model=model,
+        tokenizer=tokenizer,
+        timing_model=timing_model,
+        timing_tokenizer=timing_tokenizer,
+        diff_model=diff_model,
+        diff_tokenizer=diff_tokenizer,
+        refine_model=refine_model,
+    )
+
+
+if __name__ == "__main__":
+    main()

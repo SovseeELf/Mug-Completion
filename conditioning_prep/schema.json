@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Offline mania text-conditioning preparation, not active trainer inputs",
+  "type": "object",
+  "required": ["schema_version", "sample_id", "song_group_id", "split", "source", "task", "condition", "supervision_metadata"],
+  "properties": {
+    "schema_version": {"const": "mania_text_prep_v1"},
+    "sample_id": {"type": "string"},
+    "song_group_id": {"type": "string", "minLength": 1},
+    "split": {"enum": ["train", "validation", "test", "frozen_eval"]},
+    "source": {"type": "object", "required": ["beatmap_path", "beatmap_sha256", "audio_path", "audio_sha256", "audio_duration_ms"]},
+    "task": {"type": "object", "required": ["kind", "target_interval_ms", "target_selection"]},
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "scope_ms", "text", "template_id", "semantics"],
+      "properties": {
+        "role": {"const": "TEXT"},
+        "scope_ms": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
+        "text": {"type": "string", "minLength": 1},
+        "template_id": {"type": "string"},
+        "semantics": {"const": "absolute_description"}
+      }
+    },
+    "supervision_metadata": {"type": "object", "required": ["attributes", "grounded_facts", "review_status"]}
+  }
+}
