@@ -22,6 +22,8 @@ Both `v1` and `v2` model weights are bundled with the repository (you can switch
 
 Requirements: **Python 3.10+** and **Git** (NVIDIA GPU recommended; CPU mode is also supported).
 
+**VRAM / RAM**: GPU mode requires **2 GB of VRAM**.
+
 ```bash
 git clone https://github.com/SovseeELf/Mugcompletion.git
 cd Mugcompletion

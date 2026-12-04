@@ -22,6 +22,8 @@
 
 环境要求：**Python 3.10+**、**Git**（推荐 NVIDIA 显卡，也支持 CPU 运行）。
 
+**显存/内存**：GPU 模式需要 **2 GB 显存**。
+
 ```bash
 git clone https://github.com/SovseeELf/Mugcompletion.git
 cd Mugcompletion
